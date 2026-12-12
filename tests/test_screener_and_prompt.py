@@ -34,12 +34,14 @@ class TestScreenerHelpers(unittest.TestCase):
                 "sma_25_dev_pct": -8.0,
                 "rsi_14": 25.0,
                 "lot_type": "単元(100株)",
+                "earnings_warn": True,
             }
         )
         reason = _get_drop_reason(row, cfg)
         self.assertIn("トレンド外", reason)
         self.assertIn("25MA乖離(-8.0%)", reason)
         self.assertIn("RSI(25.0)", reason)
+        self.assertIn("決算直前(⚠️)", reason)
 
     def test_volume_profile_in_memory(self):
         con = duckdb.connect(":memory:")

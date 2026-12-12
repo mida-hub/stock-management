@@ -1,5 +1,6 @@
 import pandas as pd
 from rich.console import Console
+from stock_management.backtester import _check_signal
 from stock_management.db import get_connection
 from stock_management.ingest_jp import DEFAULT_JP_CONFIG_PATH, load_jp_config
 from stock_management.ingest_us import DEFAULT_US_CONFIG_PATH, load_us_config
@@ -23,6 +24,7 @@ def get_latest_technical_snapshot(market: str | None = None) -> pd.DataFrame:
         name,
         sector_33_name AS sector,
         date,
+        ROUND(open, 2) AS open,
         ROUND(close, 2) AS close,
         ROUND(COALESCE(raw_close, close), 2) AS raw_close,
         sma_25,
@@ -35,7 +37,9 @@ def get_latest_technical_snapshot(market: str | None = None) -> pd.DataFrame:
         rsi_14,
         vol_ratio_25d,
         drawdown_60d_pct,
-        recent_low_20d
+        recent_low_20d,
+        atr_14,
+        atr_pct
     FROM ranked
     WHERE rn = 1
     ORDER BY market, code;
@@ -211,14 +215,14 @@ def screen_core_swing_candidates(market: str | None = None) -> pd.DataFrame:
     us_cfg = load_us_config(DEFAULT_US_CONFIG_PATH).get("screening", {})
     jp_cfg = load_jp_config(DEFAULT_JP_CONFIG_PATH).get("screening", {}) if DEFAULT_JP_CONFIG_PATH.exists() else {}
 
-    cfg = jp_cfg if market == "JP" else us_cfg
-    dev_min = float(cfg.get("sma_25_dev_min", -6.0))
-    dev_max = float(cfg.get("sma_25_dev_max", 5.0))
-    rsi_min = float(cfg.get("rsi_14_min", 30.0))
-    rsi_max = float(cfg.get("rsi_14_max", 65.0))
-
     max_unit_price_jpy = float(jp_cfg.get("max_unit_price_jpy", 5000.0))
     max_skabu_price_jpy = float(jp_cfg.get("max_skabu_price_jpy", 25000.0))
+
+    # 全銘柄ベースの地合い統計を保存（--only-candidates 絞り込み後も参照可能にする）
+    breadth_total = len(df)
+    breadth_above_25 = int((df["sma_25_dev_pct"] >= 0).sum())
+    breadth_pct = (breadth_above_25 / breadth_total * 100.0) if breadth_total > 0 else 0.0
+    rsi_median = float(df["rsi_14"].median()) if df["rsi_14"].notna().any() else float("nan")
 
     df["lot_type"] = df.apply(
         _classify_lot_type,
@@ -227,13 +231,43 @@ def screen_core_swing_candidates(market: str | None = None) -> pd.DataFrame:
         max_skabu_price_jpy=max_skabu_price_jpy,
     )
 
-    cond_trend = (df["close"] >= df["sma_200"]) | (df["sma_75_slope_pct"] > 0)
-    cond_pullback = (df["sma_25_dev_pct"].between(dev_min, dev_max)) & (df["rsi_14"].between(rsi_min, rsi_max))
-    cond_affordable = df["lot_type"] != "除外(値嵩)"
-
-    df["is_candidate"] = cond_trend & cond_pullback & cond_affordable
+    # 決算直前（⚠️）を候補から自動除外するため、先にファンダメンタルズを付与
     df = _attach_jp_fundamentals(df)
     df = _attach_us_fundamentals(df)
+
+    def _eval_row(row: pd.Series) -> tuple[str, bool]:
+        cfg = jp_cfg if row["market"] == "JP" else us_cfg
+        dev_min = float(cfg.get("sma_25_dev_min", -6.0))
+        dev_max = float(cfg.get("sma_25_dev_max", 5.0))
+        rsi_min = float(cfg.get("rsi_14_min", 30.0))
+        rsi_max = float(cfg.get("rsi_14_max", 65.0))
+
+        models = [m for m in ("A", "B", "C") if _check_signal(row, m)]
+        model_str = ",".join(models)
+
+        cond_trend = (pd.notna(row["sma_200"]) and row["close"] >= row["sma_200"]) or (
+            pd.notna(row["sma_75_slope_pct"]) and row["sma_75_slope_pct"] > 0
+        )
+        cond_pullback = (
+            pd.notna(row["sma_25_dev_pct"])
+            and (dev_min <= row["sma_25_dev_pct"] <= dev_max)
+            and pd.notna(row["rsi_14"])
+            and (rsi_min <= row["rsi_14"] <= rsi_max)
+        )
+        cond_affordable = row["lot_type"] != "除外(値嵩)"
+        cond_no_earnings_warn = not bool(row.get("earnings_warn", False))
+        is_cand = ((cond_trend and cond_pullback) or bool(models)) and cond_affordable and cond_no_earnings_warn
+        return model_str, is_cand
+
+    eval_res = df.apply(_eval_row, axis=1)
+    df["signal_models"] = [r[0] for r in eval_res]
+    df["is_candidate"] = [r[1] for r in eval_res]
+    df.attrs["market_breadth"] = {
+        "total": breadth_total,
+        "above_25": breadth_above_25,
+        "pct": breadth_pct,
+        "rsi_median": rsi_median,
+    }
     return df
 
 
@@ -243,6 +277,27 @@ def print_screening_table(df: pd.DataFrame, title: str = "Technical Screening Sn
         return
 
     console.print(f"\n[bold cyan]=== {title} ===[/bold cyan]")
+    breadth = df.attrs.get("market_breadth")
+    if breadth:
+        pct = breadth["pct"]
+        rsi_med = breadth["rsi_median"]
+        rsi_str = f"{rsi_med:.1f}" if pd.notna(rsi_med) else "-"
+        status = (
+            "[green]🟢 地合い良好（Model B/押し目買い有効）[/green]"
+            if pct >= 50.0
+            else "[yellow]🟡 地合い警戒（見送り・サイズ縮小・Model C推奨）[/yellow]"
+        )
+        console.print(
+            f"地合いサマリー: 25日SMA上 {breadth['above_25']}/{breadth['total']} ({pct:.1f}%) | "
+            f"RSI中央値: {rsi_str} | {status}"
+        )
+
+    def _fmt_swing(row: pd.Series) -> str:
+        if not row["is_candidate"]:
+            return "-"
+        models = row.get("signal_models", "")
+        return f"★{models}" if models else "★候補"
+
     display_df = pd.DataFrame(
         {
             "Code": df["code"],
@@ -252,13 +307,12 @@ def print_screening_table(df: pd.DataFrame, title: str = "Technical Screening Sn
             "購入区分": df["lot_type"],
             "25d_Dev%": df["sma_25_dev_pct"].map(lambda x: f"{x:+.2f}%"),
             "75d_Slope%": df["sma_75_slope_pct"].map(lambda x: f"{x:+.2f}%"),
-            "200d_SMA": df["sma_200"].map(lambda x: f"{x:.2f}" if pd.notna(x) else "-"),
             "RSI(14)": df["rsi_14"].map(lambda x: f"{x:.1f}" if pd.notna(x) else "-"),
             "出来高倍": df["vol_ratio_25d"].map(
                 lambda x: (f"🔥{x:.2f}x" if x >= 1.5 else f"{x:.2f}x") if pd.notna(x) else "-"
             ),
+            "ATR%": df["atr_pct"].map(lambda x: f"{x:.2f}%" if pd.notna(x) else "-"),
             "60d_DD%": df["drawdown_60d_pct"].map(lambda x: f"{x:+.2f}%"),
-            "20d_Low": df["recent_low_20d"].map(lambda x: f"{x:.2f}"),
             "PER": df["per"].map(lambda x: f"{x:.1f}x" if pd.notna(x) else "-"),
             "配当%": df["div_yield_pct"].map(lambda x: f"{x:.2f}%" if pd.notna(x) else "-"),
             "営利増益%": df["op_growth_pct"].map(lambda x: f"{x:+.1f}%" if pd.notna(x) else "-"),
@@ -272,7 +326,7 @@ def print_screening_table(df: pd.DataFrame, title: str = "Technical Screening Sn
                 else "-",
                 axis=1,
             ),
-            "Swing判定": df["is_candidate"].map(lambda x: "★候補" if x else "-"),
+            "Swing判定": df.apply(_fmt_swing, axis=1),
         }
     )
     print(display_df.to_string(index=False))
@@ -342,6 +396,8 @@ def _get_drop_reason(row: pd.Series, cfg: dict) -> str:
         reasons.append(f"RSI({val})")
     if row["lot_type"] == "除外(値嵩)":
         reasons.append("値嵩(>25,000円)")
+    if bool(row.get("earnings_warn", False)):
+        reasons.append("決算直前(⚠️)")
     return ", ".join(reasons)
 
 
