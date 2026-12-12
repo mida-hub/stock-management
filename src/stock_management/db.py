@@ -92,6 +92,7 @@ WITH base AS (
         p.raw_close,
         p.volume,
         p.turnover_value,
+        LAG(p.close, 1) OVER w AS prev_close,
         p.close - LAG(p.close, 1) OVER w AS price_diff,
         AVG(p.close) OVER (w ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS sma_5,
         AVG(p.close) OVER (w ROWS BETWEEN 24 PRECEDING AND CURRENT ROW) AS sma_25,
@@ -115,7 +116,14 @@ rsi_calc AS (
         AVG(CASE WHEN price_diff > 0 THEN price_diff ELSE 0 END)
             OVER (PARTITION BY code ORDER BY date ROWS BETWEEN 13 PRECEDING AND CURRENT ROW) AS avg_gain_14,
         AVG(CASE WHEN price_diff < 0 THEN -price_diff ELSE 0 END)
-            OVER (PARTITION BY code ORDER BY date ROWS BETWEEN 13 PRECEDING AND CURRENT ROW) AS avg_loss_14
+            OVER (PARTITION BY code ORDER BY date ROWS BETWEEN 13 PRECEDING AND CURRENT ROW) AS avg_loss_14,
+        AVG(
+            GREATEST(
+                high - low,
+                ABS(high - COALESCE(prev_close, close)),
+                ABS(low - COALESCE(prev_close, close))
+            )
+        ) OVER (PARTITION BY code ORDER BY date ROWS BETWEEN 13 PRECEDING AND CURRENT ROW) AS atr_14
     FROM base
 )
 SELECT
@@ -154,7 +162,9 @@ SELECT
     ROUND((close - high_60d) / NULLIF(high_60d, 0) * 100, 2) AS drawdown_60d_pct,
     ROUND((close - high_250d) / NULLIF(high_250d, 0) * 100, 2) AS drawdown_250d_pct,
     ROUND(high_60d, 2) AS recent_high_60d,
-    ROUND(low_20d, 2) AS recent_low_20d
+    ROUND(low_20d, 2) AS recent_low_20d,
+    ROUND(atr_14, 2) AS atr_14,
+    ROUND(atr_14 / NULLIF(close, 0) * 100, 2) AS atr_pct
 FROM rsi_calc;
 
 -- 6. セクター資金流入・モメンタム VIEW

@@ -163,7 +163,9 @@ def run_backtest(
         sma_75_slope_pct,
         sma_200,
         rsi_14,
-        vol_ratio_25d
+        vol_ratio_25d,
+        atr_14,
+        atr_pct
     FROM v_technical_indicators
     WHERE market = ?
       AND date >= CURRENT_DATE - INTERVAL '{int(days)} days'
@@ -174,19 +176,6 @@ def run_backtest(
 
     if df.empty:
         return pd.DataFrame()
-
-    # ATR(14)% を銘柄ごとに計算
-    df["prev_close"] = df.groupby("code")["close"].shift(1)
-    tr = pd.concat(
-        [
-            df["high"] - df["low"],
-            (df["high"] - df["prev_close"]).abs(),
-            (df["low"] - df["prev_close"]).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    df["atr_14"] = tr.groupby(df["code"]).transform(lambda s: s.rolling(14).mean())
-    df["atr_pct"] = (df["atr_14"] / df["close"]) * 100.0
 
     allowed_dates: set | None = None
     if regime_min_pct > 0.0:
