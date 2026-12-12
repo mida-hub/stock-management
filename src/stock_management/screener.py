@@ -9,6 +9,8 @@ console = Console(width=140)
 
 
 def get_latest_technical_snapshot(market: str | None = None) -> pd.DataFrame:
+    market_filter = "AND market = ?" if market else ""
+    params = [market] if market else []
     query = f"""
     WITH ranked AS (
         SELECT
@@ -16,7 +18,7 @@ def get_latest_technical_snapshot(market: str | None = None) -> pd.DataFrame:
             ROW_NUMBER() OVER (PARTITION BY code ORDER BY date DESC) AS rn
         FROM v_technical_indicators
         WHERE market IS NOT NULL
-        {"AND market = '" + market + "'" if market else ""}
+        {market_filter}
     )
     SELECT
         code,
@@ -45,7 +47,7 @@ def get_latest_technical_snapshot(market: str | None = None) -> pd.DataFrame:
     ORDER BY market, code;
     """
     with get_connection() as con:
-        return con.execute(query).df()
+        return con.execute(query, params).df()
 
 
 def _classify_lot_type(row: pd.Series, max_unit_price_jpy: float, max_skabu_price_jpy: float) -> str:
@@ -431,6 +433,7 @@ def print_theme_basket(
             & (df["sma_25_dev_pct"].between(0.0, 8.0))
             & (df["rsi_14"].between(50.0, 70.0))
             & (df["lot_type"] != "除外(値嵩)")
+            & (~df["earnings_warn"])
         )
         theme_df = df[cond_up].sort_values("sma_75_slope_pct", ascending=False).copy()
         theme_df["is_candidate"] = True
@@ -460,7 +463,8 @@ def print_theme_basket(
             theme_df["rsi_14"].between(rsi_min, rsi_max)
         )
         cond_affordable = theme_df["lot_type"] != "除外(値嵩)"
-        theme_df["is_candidate"] = cond_trend & cond_pullback & cond_affordable
+        cond_no_earnings_warn = ~theme_df["earnings_warn"]
+        theme_df["is_candidate"] = cond_trend & cond_pullback & cond_affordable & cond_no_earnings_warn
 
     passed = theme_df[theme_df["is_candidate"]].sort_values("sma_25_dev_pct").head(max_stocks).copy()
     dropped = theme_df[~theme_df["is_candidate"]].copy()
