@@ -2,6 +2,8 @@ import unittest
 import duckdb
 import pandas as pd
 
+from stock_management.backtester import _check_signal
+from stock_management.db import SCHEMA_SQL
 from stock_management.screener import _classify_lot_type, _get_drop_reason
 
 
@@ -59,6 +61,57 @@ class TestScreenerHelpers(unittest.TestCase):
         ).df()
         self.assertEqual(len(vp_df), 3)
         self.assertEqual(vp_df["volume"].sum(), 6000.0)
+
+    def test_check_signal_models(self):
+        base = {
+            "close": 1000.0,
+            "open": 990.0,
+            "sma_200": 950.0,
+            "sma_75_slope_pct": 0.5,
+            "sma_25_dev_pct": 1.0,
+            "rsi_14": 50.0,
+            "vol_ratio_25d": 1.6,
+            "atr_pct": 2.5,
+        }
+        # Model A / B / C いずれも条件を満たす
+        self.assertTrue(_check_signal(pd.Series(base), "A"))
+        self.assertTrue(_check_signal(pd.Series(base), "B"))
+        self.assertTrue(_check_signal(pd.Series(base), "C"))
+
+        # 陰線では Model A / B は False（Model C は陽線条件なしのため True）
+        bearish = dict(base, open=1010.0)
+        self.assertFalse(_check_signal(pd.Series(bearish), "A"))
+        self.assertFalse(_check_signal(pd.Series(bearish), "B"))
+        self.assertTrue(_check_signal(pd.Series(bearish), "C"))
+
+        # 出来高倍率が 1.5 未満なら Model B は False
+        low_vol = dict(base, vol_ratio_25d=1.49)
+        self.assertFalse(_check_signal(pd.Series(low_vol), "B"))
+
+        # ATR% が 3.0 超なら Model C は False
+        high_atr = dict(base, atr_pct=3.01)
+        self.assertFalse(_check_signal(pd.Series(high_atr), "C"))
+
+    def test_v_technical_indicators_atr_in_memory(self):
+        con = duckdb.connect(":memory:")
+        con.execute(SCHEMA_SQL)
+        con.execute(
+            "INSERT INTO stocks (code, market, name) VALUES ('TEST', 'JP', 'Test Corp')"
+        )
+        # 20日分のダミーデータ（高値-安値=20、終値=1000 なので ATR14=20, ATR%=2.0%）
+        rows = [
+            ("TEST", f"2026-11-{d:02d}", 995.0, 1010.0, 990.0, 1000.0, 1000.0, 100000.0, 100000000.0)
+            for d in range(1, 21)
+        ]
+        con.executemany(
+            "INSERT INTO daily_prices VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows
+        )
+        res = con.execute(
+            "SELECT atr_14, atr_pct FROM v_technical_indicators WHERE code = 'TEST' ORDER BY date DESC LIMIT 1"
+        ).fetchone()
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res[0], 20.0, places=2)
+        self.assertAlmostEqual(res[1], 2.0, places=2)
 
 
 if __name__ == "__main__":
